@@ -1,0 +1,17 @@
+{
+  "name": "auction-management-api",
+  "version": "1.0.0",
+  "description": "小型线下拍卖的保证金与出价流水管理 API 服务",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "dev": "node app.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "sqlite3": "^5.1.6",
+    "body-parser": "^1.20.2"
+  },
+  "author": "",
+  "license": "MIT"
+}
