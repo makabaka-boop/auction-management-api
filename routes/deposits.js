@@ -3,6 +3,7 @@ const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
 const { syncSettlement } = require('../middleware/settlement');
+const { validatePagination, validateStatus, VALID_DEPOSIT_STATUSES } = require('../middleware/validator');
 
 router.use(auditLogger('deposits'));
 
@@ -46,8 +47,12 @@ router.post('/', (req, res) => {
   });
 });
 
-router.get('/', (req, res) => {
-  const { page = 1, limit = 20, bidder_id, auction_id, status } = req.query;
+router.get('/', validatePagination, (req, res) => {
+  const { page, limit, bidder_id, auction_id, status } = req.query;
+
+  const statusErr = validateStatus(status, VALID_DEPOSIT_STATUSES, 'status');
+  if (statusErr) return res.status(400).json({ error: statusErr });
+
   const offset = (page - 1) * limit;
   
   let query = `SELECT d.*, b.name as bidder_name, b.phone, a.name as auction_name, a.session_no 
@@ -84,7 +89,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page, limit });
     });
   });
 });
@@ -114,12 +119,12 @@ router.post('/:id/refund', (req, res) => {
     if (deposit.status === 'deducted') return res.status(400).json({ error: '该保证金已被扣除，无法退还' });
 
     db.get(`SELECT COUNT(*) as count FROM deals 
-            WHERE bidder_id = ? AND auction_id = ? AND is_default = 0`,
+            WHERE bidder_id = ? AND auction_id = ? AND is_default = 0 AND payment_status != 'paid'`,
       [deposit.bidder_id, deposit.auction_id],
       (err, result) => {
         if (err) return res.status(500).json({ error: err.message });
         if (result.count > 0) {
-          return res.status(400).json({ error: '该竞买人在本场有成交记录，需先完成付款或标记违约后才能处理保证金' });
+          return res.status(400).json({ error: '该竞买人在本场有未付款的成交记录，需先完成付款或标记违约后才能退还保证金' });
         }
         
         db.run(`UPDATE deposits SET status = ?, refund_time = COALESCE(?, CURRENT_TIMESTAMP), 

@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const { auditLogger, logManual } = require('../middleware/audit');
+const { validatePagination, validateStatus, VALID_PAYMENT_STATUSES, VALID_SETTLEMENT_STATUSES } = require('../middleware/validator');
 
 router.use(auditLogger('settlements'));
 
@@ -14,8 +15,14 @@ function generateSettlementNo() {
   return `STL-${y}${m}${d}-${rand}`;
 }
 
-router.get('/', (req, res) => {
-  const { page = 1, limit = 20, auction_id, payment_status, settlement_status } = req.query;
+router.get('/', validatePagination, (req, res) => {
+  const { page, limit, auction_id, payment_status, settlement_status } = req.query;
+
+  const paymentStatusErr = validateStatus(payment_status, VALID_PAYMENT_STATUSES, 'payment_status');
+  if (paymentStatusErr) return res.status(400).json({ error: paymentStatusErr });
+  const settlementStatusErr = validateStatus(settlement_status, VALID_SETTLEMENT_STATUSES, 'settlement_status');
+  if (settlementStatusErr) return res.status(400).json({ error: settlementStatusErr });
+
   const offset = (page - 1) * limit;
 
   let query = `SELECT s.*, a.name as auction_name, a.session_no, a.start_time, a.end_time
@@ -51,7 +58,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page, limit });
     });
   });
 });

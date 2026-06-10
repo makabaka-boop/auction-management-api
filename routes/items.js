@@ -2,11 +2,16 @@ const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
+const { validatePagination, validateStatus, validatePositiveNumber, VALID_ITEM_STATUSES } = require('../middleware/validator');
 
 router.use(auditLogger('items'));
 
-router.get('/', (req, res) => {
-  const { page = 1, limit = 20, auction_id, status } = req.query;
+router.get('/', validatePagination, (req, res) => {
+  const { page, limit, auction_id, status } = req.query;
+
+  const statusErr = validateStatus(status, VALID_ITEM_STATUSES, 'status');
+  if (statusErr) return res.status(400).json({ error: statusErr });
+
   const offset = (page - 1) * limit;
   
   let query = 'SELECT * FROM items';
@@ -37,7 +42,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page, limit });
     });
   });
 });
@@ -52,18 +57,56 @@ router.get('/:id', (req, res) => {
 
 router.put('/:id', (req, res) => {
   const { item_no, name, description, starting_price, reserve_price, bid_increment, status, image_url } = req.body;
-  db.run(`UPDATE items SET item_no = COALESCE(?, item_no), name = COALESCE(?, name),
-          description = COALESCE(?, description), starting_price = COALESCE(?, starting_price),
-          reserve_price = COALESCE(?, reserve_price), bid_increment = COALESCE(?, bid_increment),
-          status = COALESCE(?, status), image_url = COALESCE(?, image_url),
-          updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-    [item_no, name, description, starting_price, reserve_price, bid_increment, status, image_url, req.params.id],
-    function(err) {
+
+  if (req.body.auction_id !== undefined) {
+    return res.status(400).json({ error: '不允许修改拍品所属专场' });
+  }
+
+  const statusErr = validateStatus(status, VALID_ITEM_STATUSES, 'status');
+  if (statusErr) return res.status(400).json({ error: statusErr });
+
+  if (starting_price !== undefined && starting_price !== null) {
+    const err = validatePositiveNumber(starting_price, '起拍价');
+    if (err) return res.status(400).json({ error: err });
+  }
+  if (reserve_price !== undefined && reserve_price !== null) {
+    const err = validatePositiveNumber(reserve_price, '保留价');
+    if (err) return res.status(400).json({ error: err });
+  }
+  if (bid_increment !== undefined && bid_increment !== null) {
+    const err = validatePositiveNumber(bid_increment, '加价阶梯');
+    if (err) return res.status(400).json({ error: err });
+  }
+
+  db.get('SELECT i.*, a.status as auction_status FROM items i JOIN auctions a ON i.auction_id = a.id WHERE i.id = ?',
+    [req.params.id], (err, item) => {
       if (err) return res.status(500).json({ error: err.message });
-      if (this.changes === 0) return res.status(404).json({ error: '拍品不存在' });
-      db.get('SELECT * FROM items WHERE id = ?', [req.params.id], (err, row) => {
-        res.json(row);
-      });
+      if (!item) return res.status(404).json({ error: '拍品不存在' });
+      if (item.auction_status === 'ended') {
+        return res.status(400).json({ error: '拍卖已结束，无法修改拍品信息' });
+      }
+
+      const finalStartingPrice = starting_price !== undefined && starting_price !== null ? Number(starting_price) : item.starting_price;
+      const finalReservePrice = reserve_price !== undefined && reserve_price !== null ? Number(reserve_price) : item.reserve_price;
+
+      if (finalReservePrice !== null && finalReservePrice < finalStartingPrice) {
+        return res.status(400).json({ error: '保留价不能低于起拍价' });
+      }
+
+      db.run(`UPDATE items SET item_no = COALESCE(?, item_no), name = COALESCE(?, name),
+              description = COALESCE(?, description), starting_price = COALESCE(?, starting_price),
+              reserve_price = COALESCE(?, reserve_price), bid_increment = COALESCE(?, bid_increment),
+              status = COALESCE(?, status), image_url = COALESCE(?, image_url),
+              updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        [item_no, name, description, starting_price, reserve_price, bid_increment, status, image_url, req.params.id],
+        function(err) {
+          if (err) return res.status(500).json({ error: err.message });
+          if (this.changes === 0) return res.status(404).json({ error: '拍品不存在' });
+          db.get('SELECT * FROM items WHERE id = ?', [req.params.id], (err, row) => {
+            res.json(row);
+          });
+        }
+      );
     }
   );
 });
