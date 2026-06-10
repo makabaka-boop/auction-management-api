@@ -4,6 +4,16 @@ const db = require('../database');
 const { auditLogger, logManual } = require('../middleware/audit');
 const { syncSettlement } = require('../middleware/settlement');
 
+const VALID_AUCTION_STATUS = ['pending', 'ongoing', 'ended', 'cancelled'];
+
+function parsePagination(query) {
+  const pageNum = parseInt(query.page, 10);
+  const limitNum = parseInt(query.limit, 10);
+  const page = Number.isFinite(pageNum) && pageNum > 0 ? pageNum : 1;
+  const limit = Number.isFinite(limitNum) && limitNum > 0 && limitNum <= 200 ? limitNum : 20;
+  return { page, limit, offset: (page - 1) * limit };
+}
+
 router.use(auditLogger('auctions'));
 
 router.post('/', (req, res) => {
@@ -28,8 +38,11 @@ router.post('/', (req, res) => {
 });
 
 router.get('/', (req, res) => {
-  const { page = 1, limit = 20, status } = req.query;
-  const offset = (page - 1) * limit;
+  const { status } = req.query;
+  const { page, limit, offset } = parsePagination(req.query);
+  if (status && !VALID_AUCTION_STATUS.includes(status)) {
+    return res.status(400).json({ error: '无效的专场状态' });
+  }
   
   let query = 'SELECT * FROM auctions';
   let params = [];
@@ -38,7 +51,7 @@ router.get('/', (req, res) => {
     params.push(status);
   }
   query += ' ORDER BY created_at DESC LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), offset);
+  params.push(limit, offset);
 
   db.all(query, params, (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -46,7 +59,7 @@ router.get('/', (req, res) => {
       status ? [status] : [], 
       (err, count) => {
         if (err) return res.status(500).json({ error: err.message });
-        res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+        res.json({ data: rows, total: count.total, page, limit });
       }
     );
   });
@@ -62,6 +75,9 @@ router.get('/:id', (req, res) => {
 
 router.put('/:id', (req, res) => {
   const { name, session_no, start_time, end_time, location, description, status } = req.body;
+  if (status !== undefined && !VALID_AUCTION_STATUS.includes(status)) {
+    return res.status(400).json({ error: '无效的专场状态' });
+  }
   db.run(`UPDATE auctions SET name = COALESCE(?, name), session_no = COALESCE(?, session_no),
           start_time = COALESCE(?, start_time), end_time = COALESCE(?, end_time),
           location = COALESCE(?, location), description = COALESCE(?, description),
@@ -149,69 +165,114 @@ router.get('/:id/items', (req, res) => {
 router.post('/:id/end', (req, res) => {
   const auction_id = req.params.id;
 
-  db.serialize(() => {
-    db.run('BEGIN TRANSACTION');
+  db.get('SELECT * FROM auctions WHERE id = ?', [auction_id], (err, auction) => {
+    if (err) return res.status(500).json({ error: err.message });
+    if (!auction) return res.status(404).json({ error: '拍卖专场不存在' });
+    if (auction.status === 'ended') {
+      return res.status(400).json({ error: '该拍卖专场已结束' });
+    }
 
-    db.run('UPDATE auctions SET status = ? WHERE id = ?', ['ended', auction_id], function(err) {
-      if (err) {
-        db.run('ROLLBACK');
-        return res.status(500).json({ error: err.message });
-      }
-      if (this.changes === 0) {
-        db.run('ROLLBACK');
-        return res.status(404).json({ error: '拍卖专场不存在' });
-      }
+    db.all(`SELECT i.*, 
+            (SELECT bidder_id FROM bids WHERE item_id = i.id AND is_valid = 1 ORDER BY bid_price DESC LIMIT 1) as winner_id,
+            (SELECT bid_price FROM bids WHERE item_id = i.id AND is_valid = 1 ORDER BY bid_price DESC LIMIT 1) as final_price
+            FROM items i WHERE i.auction_id = ?`,
+      [auction_id],
+      (err, items) => {
+        if (err) return res.status(500).json({ error: err.message });
 
-      db.all(`SELECT i.*, 
-              (SELECT bidder_id FROM bids WHERE item_id = i.id AND is_valid = 1 ORDER BY bid_price DESC LIMIT 1) as winner_id,
-              (SELECT bid_price FROM bids WHERE item_id = i.id AND is_valid = 1 ORDER BY bid_price DESC LIMIT 1) as final_price
-              FROM items i WHERE i.auction_id = ?`,
-        [auction_id],
-        (err, items) => {
-          if (err) {
-            db.run('ROLLBACK');
-            return res.status(500).json({ error: err.message });
-          }
+        db.serialize(() => {
+          db.run('BEGIN TRANSACTION');
 
-          let completed = 0;
-          const total = items.length;
-          if (total === 0) {
-            db.run('COMMIT');
-            logManual('end_auction', 'auctions', { auction_id, items_count: 0 });
-            return res.json({ message: '拍卖已结束，无成交拍品' });
-          }
+          let aborted = false;
+          const abort = (statusCode, payload) => {
+            if (aborted) return;
+            aborted = true;
+            db.run('ROLLBACK', () => {
+              res.status(statusCode).json(payload);
+            });
+          };
 
-          items.forEach((item, index) => {
-            if (item.winner_id && item.final_price >= item.starting_price) {
-              db.run(`INSERT OR REPLACE INTO deals (item_id, bidder_id, auction_id, deal_price, status) 
-                      VALUES (?, ?, ?, ?, ?)`,
-                [item.id, item.winner_id, auction_id, item.final_price, 'success'],
-                (err) => {
-                  if (err) console.error('Create deal error:', err);
-                  db.run('UPDATE items SET status = ? WHERE id = ?', ['sold', item.id]);
-                }
-              );
-            } else {
-              db.run('UPDATE items SET status = ? WHERE id = ?', ['unsold', item.id]);
-            }
+          db.run('UPDATE auctions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+            ['ended', auction_id],
+            function(err) {
+              if (aborted) return;
+              if (err) return abort(500, { error: err.message });
+              if (this.changes === 0) return abort(404, { error: '拍卖专场不存在' });
 
-            if (++completed === total) {
-              db.run('COMMIT', (err) => {
-                if (err) {
-                  db.run('ROLLBACK');
-                  return res.status(500).json({ error: err.message });
-                }
-                logManual('end_auction', 'auctions', { auction_id, items_count: total });
-                syncSettlement(auction_id, (syncErr) => {
-                  if (syncErr) console.error('Sync settlement error:', syncErr.message);
+              const total = items.length;
+              let processed = 0;
+              let soldCount = 0;
+              let unsoldCount = 0;
+
+              const finalize = () => {
+                if (aborted) return;
+                db.run('COMMIT', (err) => {
+                  if (err) return abort(500, { error: err.message });
+                  logManual('end_auction', 'auctions', { auction_id, items_count: total, sold_count: soldCount, unsold_count: unsoldCount });
+                  syncSettlement(auction_id, (syncErr) => {
+                    if (syncErr) console.error('Sync settlement error:', syncErr.message);
+                  });
+                  res.json({
+                    message: total === 0 ? '拍卖已结束，无成交拍品' : '拍卖已结束，成交记录已生成',
+                    items_count: total,
+                    sold_count: soldCount,
+                    unsold_count: unsoldCount
+                  });
                 });
-                res.json({ message: '拍卖已结束，成交记录已生成', items_count: total });
-              });
+              };
+
+              if (total === 0) {
+                return finalize();
+              }
+
+              const handleNext = (i) => {
+                if (aborted) return;
+                if (i >= total) return finalize();
+                const item = items[i];
+                const meetsStartPrice = item.winner_id && item.final_price >= item.starting_price;
+                const reserveOk = item.reserve_price === null || item.reserve_price === undefined
+                  ? true
+                  : item.final_price >= item.reserve_price;
+
+                if (meetsStartPrice && reserveOk) {
+                  db.run(`INSERT OR REPLACE INTO deals (item_id, bidder_id, auction_id, deal_price, status) 
+                          VALUES (?, ?, ?, ?, ?)`,
+                    [item.id, item.winner_id, auction_id, item.final_price, 'success'],
+                    (err) => {
+                      if (aborted) return;
+                      if (err) return abort(500, { error: '生成成交记录失败: ' + err.message });
+                      db.run('UPDATE items SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                        ['sold', item.id],
+                        (err) => {
+                          if (aborted) return;
+                          if (err) return abort(500, { error: '更新拍品状态失败: ' + err.message });
+                          soldCount++;
+                          processed++;
+                          handleNext(i + 1);
+                        }
+                      );
+                    }
+                  );
+                } else {
+                  db.run('UPDATE items SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                    ['unsold', item.id],
+                    (err) => {
+                      if (aborted) return;
+                      if (err) return abort(500, { error: '更新拍品状态失败: ' + err.message });
+                      unsoldCount++;
+                      processed++;
+                      handleNext(i + 1);
+                    }
+                  );
+                }
+              };
+
+              handleNext(0);
             }
-          });
-        }
-      );
-    });
+          );
+        });
+      }
+    );
   });
 });
 

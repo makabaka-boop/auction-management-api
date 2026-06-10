@@ -15,8 +15,19 @@ function generateSettlementNo() {
 }
 
 router.get('/', (req, res) => {
-  const { page = 1, limit = 20, auction_id, payment_status, settlement_status } = req.query;
+  const { auction_id, payment_status, settlement_status } = req.query;
+  const pageNum = parseInt(req.query.page, 10);
+  const limitNum = parseInt(req.query.limit, 10);
+  const page = Number.isFinite(pageNum) && pageNum > 0 ? pageNum : 1;
+  const limit = Number.isFinite(limitNum) && limitNum > 0 && limitNum <= 200 ? limitNum : 20;
   const offset = (page - 1) * limit;
+
+  if (payment_status && !['unpaid', 'paid', 'partial'].includes(payment_status)) {
+    return res.status(400).json({ error: '无效的付款状态' });
+  }
+  if (settlement_status && !['pending', 'processing', 'completed', 'cancelled'].includes(settlement_status)) {
+    return res.status(400).json({ error: '无效的结算状态' });
+  }
 
   let query = `SELECT s.*, a.name as auction_name, a.session_no, a.start_time, a.end_time
                FROM settlements s JOIN auctions a ON s.auction_id = a.id`;
@@ -40,7 +51,7 @@ router.get('/', (req, res) => {
     query += ' WHERE ' + conditions.join(' AND ');
   }
   query += ' ORDER BY s.created_at DESC LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), offset);
+  params.push(limit, offset);
 
   db.all(query, params, (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -51,7 +62,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page, limit });
     });
   });
 });
