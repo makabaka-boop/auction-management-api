@@ -3,6 +3,8 @@ const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
 
+const VALID_BIDDER_STATUS = ['active', 'inactive'];
+
 router.use(auditLogger('bidders'));
 
 router.post('/', (req, res) => {
@@ -26,8 +28,16 @@ router.post('/', (req, res) => {
 });
 
 router.get('/', (req, res) => {
-  const { page = 1, limit = 20, status } = req.query;
+  const { status } = req.query;
+  const pageNum = parseInt(req.query.page, 10);
+  const limitNum = parseInt(req.query.limit, 10);
+  const page = Number.isFinite(pageNum) && pageNum > 0 ? pageNum : 1;
+  const limit = Number.isFinite(limitNum) && limitNum > 0 && limitNum <= 200 ? limitNum : 20;
   const offset = (page - 1) * limit;
+  
+  if (status && !VALID_BIDDER_STATUS.includes(status)) {
+    return res.status(400).json({ error: '无效的竞买人状态' });
+  }
   
   let query = 'SELECT * FROM bidders';
   let params = [];
@@ -36,7 +46,7 @@ router.get('/', (req, res) => {
     params.push(status);
   }
   query += ' ORDER BY created_at DESC LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), offset);
+  params.push(limit, offset);
 
   db.all(query, params, (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -44,7 +54,7 @@ router.get('/', (req, res) => {
       status ? [status] : [], 
       (err, count) => {
         if (err) return res.status(500).json({ error: err.message });
-        res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+        res.json({ data: rows, total: count.total, page, limit });
       }
     );
   });
@@ -60,6 +70,9 @@ router.get('/:id', (req, res) => {
 
 router.put('/:id', (req, res) => {
   const { name, phone, id_card, address, status } = req.body;
+  if (status !== undefined && !VALID_BIDDER_STATUS.includes(status)) {
+    return res.status(400).json({ error: '无效的竞买人状态' });
+  }
   db.run(`UPDATE bidders SET name = COALESCE(?, name), phone = COALESCE(?, phone), 
           id_card = COALESCE(?, id_card), address = COALESCE(?, address), 
           status = COALESCE(?, status), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,

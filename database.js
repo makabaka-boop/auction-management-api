@@ -5,6 +5,7 @@ const dbPath = path.join(__dirname, 'auction.db');
 const db = new sqlite3.Database(dbPath);
 
 db.serialize(() => {
+  db.run('PRAGMA foreign_keys = ON');
   db.run(`CREATE TABLE IF NOT EXISTS bidders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,

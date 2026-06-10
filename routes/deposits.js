@@ -47,8 +47,16 @@ router.post('/', (req, res) => {
 });
 
 router.get('/', (req, res) => {
-  const { page = 1, limit = 20, bidder_id, auction_id, status } = req.query;
+  const { bidder_id, auction_id, status } = req.query;
+  const pageNum = parseInt(req.query.page, 10);
+  const limitNum = parseInt(req.query.limit, 10);
+  const page = Number.isFinite(pageNum) && pageNum > 0 ? pageNum : 1;
+  const limit = Number.isFinite(limitNum) && limitNum > 0 && limitNum <= 200 ? limitNum : 20;
   const offset = (page - 1) * limit;
+  
+  if (status && !['paid', 'refunded', 'deducted'].includes(status)) {
+    return res.status(400).json({ error: '无效的保证金状态' });
+  }
   
   let query = `SELECT d.*, b.name as bidder_name, b.phone, a.name as auction_name, a.session_no 
                FROM deposits d JOIN bidders b ON d.bidder_id = b.id 
@@ -73,7 +81,7 @@ router.get('/', (req, res) => {
     query += ' WHERE ' + conditions.join(' AND ');
   }
   query += ' ORDER BY d.created_at DESC LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), offset);
+  params.push(limit, offset);
 
   db.all(query, params, (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -84,7 +92,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page, limit });
     });
   });
 });
@@ -114,12 +122,12 @@ router.post('/:id/refund', (req, res) => {
     if (deposit.status === 'deducted') return res.status(400).json({ error: '该保证金已被扣除，无法退还' });
 
     db.get(`SELECT COUNT(*) as count FROM deals 
-            WHERE bidder_id = ? AND auction_id = ? AND is_default = 0`,
+            WHERE bidder_id = ? AND auction_id = ? AND is_default = 0 AND payment_status != 'paid'`,
       [deposit.bidder_id, deposit.auction_id],
       (err, result) => {
         if (err) return res.status(500).json({ error: err.message });
         if (result.count > 0) {
-          return res.status(400).json({ error: '该竞买人在本场有成交记录，需先完成付款或标记违约后才能处理保证金' });
+          return res.status(400).json({ error: '该竞买人在本场存在未付款成交记录，需先完成付款或标记违约后才能处理保证金' });
         }
         
         db.run(`UPDATE deposits SET status = ?, refund_time = COALESCE(?, CURRENT_TIMESTAMP), 
