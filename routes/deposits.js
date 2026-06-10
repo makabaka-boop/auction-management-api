@@ -3,6 +3,15 @@ const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
 const { syncSettlement } = require('../middleware/settlement');
+const { 
+  validatePagination, 
+  validatePositiveNumber,
+  validateStatus, 
+  DEPOSIT_STATUSES,
+  runAsync,
+  getAsync,
+  allAsync
+} = require('../utils');
 
 router.use(auditLogger('deposits'));
 
@@ -11,9 +20,17 @@ router.post('/', (req, res) => {
   if (!bidder_id || !auction_id || amount === undefined || amount === null) {
     return res.status(400).json({ error: '竞买人ID、专场ID和保证金金额为必填项' });
   }
-  const amountNum = Number(amount);
-  if (isNaN(amountNum) || !isFinite(amountNum) || amountNum <= 0) {
-    return res.status(400).json({ error: '保证金金额必须是有效的正数' });
+  
+  if (isNaN(parseInt(bidder_id))) {
+    return res.status(400).json({ error: '竞买人ID必须是有效数字' });
+  }
+  if (isNaN(parseInt(auction_id))) {
+    return res.status(400).json({ error: '专场ID必须是有效数字' });
+  }
+  
+  const amountValidation = validatePositiveNumber(amount, '保证金金额');
+  if (!amountValidation.valid) {
+    return res.status(400).json({ error: amountValidation.error });
   }
 
   db.get('SELECT * FROM bidders WHERE id = ?', [bidder_id], (err, bidder) => {
@@ -28,7 +45,7 @@ router.post('/', (req, res) => {
 
       db.run(`INSERT INTO deposits (bidder_id, auction_id, amount, payment_method, transaction_no, remark, status) 
               VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [bidder_id, auction_id, amountNum, payment_method, transaction_no, remark, 'paid'],
+        [bidder_id, auction_id, amountValidation.value, payment_method, transaction_no, remark, 'paid'],
         function(err) {
           if (err) {
             if (err.message.includes('UNIQUE constraint')) {
@@ -37,7 +54,7 @@ router.post('/', (req, res) => {
             return res.status(500).json({ error: err.message });
           }
           res.status(201).json({ 
-            id: this.lastID, bidder_id, auction_id, amount: amountNum, status: 'paid', 
+            id: this.lastID, bidder_id, auction_id, amount: amountValidation.value, status: 'paid', 
             bidder_name: bidder.name, auction_name: auction.name 
           });
         }
@@ -48,7 +65,22 @@ router.post('/', (req, res) => {
 
 router.get('/', (req, res) => {
   const { page = 1, limit = 20, bidder_id, auction_id, status } = req.query;
-  const offset = (page - 1) * limit;
+  
+  const pagination = validatePagination(page, limit);
+  if (!pagination.valid) {
+    return res.status(400).json({ error: pagination.error });
+  }
+
+  if (bidder_id !== undefined && isNaN(parseInt(bidder_id))) {
+    return res.status(400).json({ error: 'bidder_id必须是有效数字' });
+  }
+  if (auction_id !== undefined && isNaN(parseInt(auction_id))) {
+    return res.status(400).json({ error: 'auction_id必须是有效数字' });
+  }
+  if (status !== undefined) {
+    const v = validateStatus(status, DEPOSIT_STATUSES, '保证金状态');
+    if (!v.valid) return res.status(400).json({ error: v.error });
+  }
   
   let query = `SELECT d.*, b.name as bidder_name, b.phone, a.name as auction_name, a.session_no 
                FROM deposits d JOIN bidders b ON d.bidder_id = b.id 
@@ -58,11 +90,11 @@ router.get('/', (req, res) => {
   
   if (bidder_id) {
     conditions.push('d.bidder_id = ?');
-    params.push(bidder_id);
+    params.push(parseInt(bidder_id));
   }
   if (auction_id) {
     conditions.push('d.auction_id = ?');
-    params.push(auction_id);
+    params.push(parseInt(auction_id));
   }
   if (status) {
     conditions.push('d.status = ?');
@@ -73,7 +105,7 @@ router.get('/', (req, res) => {
     query += ' WHERE ' + conditions.join(' AND ');
   }
   query += ' ORDER BY d.created_at DESC LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), offset);
+  params.push(pagination.limit, pagination.offset);
 
   db.all(query, params, (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -84,7 +116,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page: pagination.page, limit: pagination.limit });
     });
   });
 });
@@ -103,42 +135,48 @@ router.get('/:id', (req, res) => {
   );
 });
 
-router.post('/:id/refund', (req, res) => {
+router.post('/:id/refund', async (req, res) => {
   const { refund_time, remark } = req.body;
   const deposit_id = req.params.id;
 
-  db.get('SELECT * FROM deposits WHERE id = ?', [deposit_id], (err, deposit) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (!deposit) return res.status(404).json({ error: '保证金记录不存在' });
-    if (deposit.status === 'refunded') return res.status(400).json({ error: '该保证金已退还' });
-    if (deposit.status === 'deducted') return res.status(400).json({ error: '该保证金已被扣除，无法退还' });
+  try {
+    const deposit = await getAsync('SELECT * FROM deposits WHERE id = ?', [deposit_id]);
+    if (!deposit) {
+      return res.status(404).json({ error: '保证金记录不存在' });
+    }
+    if (deposit.status === 'refunded') {
+      return res.status(400).json({ error: '该保证金已退还' });
+    }
+    if (deposit.status === 'deducted') {
+      return res.status(400).json({ error: '该保证金已被扣除，无法退还' });
+    }
 
-    db.get(`SELECT COUNT(*) as count FROM deals 
-            WHERE bidder_id = ? AND auction_id = ? AND is_default = 0`,
-      [deposit.bidder_id, deposit.auction_id],
-      (err, result) => {
-        if (err) return res.status(500).json({ error: err.message });
-        if (result.count > 0) {
-          return res.status(400).json({ error: '该竞买人在本场有成交记录，需先完成付款或标记违约后才能处理保证金' });
-        }
-        
-        db.run(`UPDATE deposits SET status = ?, refund_time = COALESCE(?, CURRENT_TIMESTAMP), 
-                remark = COALESCE(?, remark), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-          ['refunded', refund_time, remark, deposit_id],
-          function(err) {
-            if (err) return res.status(500).json({ error: err.message });
-            syncSettlement(deposit.auction_id, (syncErr) => {
-              if (syncErr) console.error('Sync settlement error:', syncErr.message);
-            });
-            res.json({ message: '保证金已退还', id: deposit_id, status: 'refunded' });
-          }
-        );
-      }
+    const pendingDealCount = await getAsync(`SELECT COUNT(*) as count FROM deals 
+            WHERE bidder_id = ? AND auction_id = ? AND is_default = 0 AND payment_status != 'paid'`,
+      [deposit.bidder_id, deposit.auction_id]
     );
-  });
+    
+    if (pendingDealCount.count > 0) {
+      return res.status(400).json({ 
+        error: '该竞买人在本场有未完成付款的成交记录，需先完成付款或标记违约后才能退还保证金' 
+      });
+    }
+    
+    await runAsync(`UPDATE deposits SET status = ?, refund_time = COALESCE(?, CURRENT_TIMESTAMP), 
+            remark = COALESCE(?, remark), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+      ['refunded', refund_time, remark, deposit_id]
+    );
+
+    syncSettlement(deposit.auction_id, (syncErr) => {
+      if (syncErr) console.error('Sync settlement error:', syncErr.message);
+    });
+    res.json({ message: '保证金已退还', id: parseInt(deposit_id), status: 'refunded' });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
 });
 
-router.post('/:id/deduct', (req, res) => {
+router.post('/:id/deduct', async (req, res) => {
   const { reason, remark } = req.body;
   const deposit_id = req.params.id;
 
@@ -146,48 +184,47 @@ router.post('/:id/deduct', (req, res) => {
     return res.status(400).json({ error: '扣款原因为必填项' });
   }
 
-  db.get('SELECT * FROM deposits WHERE id = ?', [deposit_id], (err, deposit) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (!deposit) return res.status(404).json({ error: '保证金记录不存在' });
-    if (deposit.status === 'refunded') return res.status(400).json({ error: '该保证金已退还，无法扣除' });
-    if (deposit.status === 'deducted') return res.status(400).json({ error: '该保证金已被扣除' });
+  try {
+    await runAsync('BEGIN TRANSACTION');
 
-    db.serialize(() => {
-      db.run('BEGIN TRANSACTION');
+    const deposit = await getAsync('SELECT * FROM deposits WHERE id = ?', [deposit_id]);
+    if (!deposit) {
+      await runAsync('ROLLBACK');
+      return res.status(404).json({ error: '保证金记录不存在' });
+    }
+    if (deposit.status === 'refunded') {
+      await runAsync('ROLLBACK');
+      return res.status(400).json({ error: '该保证金已退还，无法扣除' });
+    }
+    if (deposit.status === 'deducted') {
+      await runAsync('ROLLBACK');
+      return res.status(400).json({ error: '该保证金已被扣除' });
+    }
 
-      db.run(`UPDATE deposits SET status = ?, remark = COALESCE(?, remark), 
-              updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-        ['deducted', remark || reason, deposit_id],
-        function(err) {
-          if (err) {
-            db.run('ROLLBACK');
-            return res.status(500).json({ error: err.message });
-          }
+    await runAsync(`UPDATE deposits SET status = ?, remark = COALESCE(?, remark), 
+            updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+      ['deducted', remark || reason, deposit_id]
+    );
 
-          db.run(`UPDATE deals SET is_default = 1, default_reason = ?, deposit_status = 'deducted'
-                  WHERE bidder_id = ? AND auction_id = ?`,
-            [reason, deposit.bidder_id, deposit.auction_id],
-            function(err) {
-              if (err) {
-                db.run('ROLLBACK');
-                return res.status(500).json({ error: err.message });
-              }
-              db.run('COMMIT', (err) => {
-                if (err) {
-                  db.run('ROLLBACK');
-                  return res.status(500).json({ error: err.message });
-                }
-                syncSettlement(deposit.auction_id, (syncErr) => {
-                  if (syncErr) console.error('Sync settlement error:', syncErr.message);
-                });
-                res.json({ message: '保证金已扣除，已标记为违约', id: deposit_id, status: 'deducted' });
-              });
-            }
-          );
-        }
-      );
+    await runAsync(`UPDATE deals SET is_default = 1, default_reason = ?, deposit_status = 'deducted'
+            WHERE bidder_id = ? AND auction_id = ? AND is_default = 0`,
+      [reason, deposit.bidder_id, deposit.auction_id]
+    );
+
+    await runAsync('COMMIT');
+
+    syncSettlement(deposit.auction_id, (syncErr) => {
+      if (syncErr) console.error('Sync settlement error:', syncErr.message);
     });
-  });
+    res.json({ message: '保证金已扣除，相关未违约成交已标记为违约', id: parseInt(deposit_id), status: 'deducted' });
+  } catch (err) {
+    try {
+      await runAsync('ROLLBACK');
+    } catch (rollbackErr) {
+      console.error('Rollback error:', rollbackErr.message);
+    }
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 module.exports = router;

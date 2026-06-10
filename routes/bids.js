@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
+const { validatePagination, runAsync, getAsync, allAsync } = require('../utils');
 
 router.use(auditLogger('bids'));
 
@@ -13,6 +14,12 @@ router.post('/', (req, res) => {
   const bidPriceNum = Number(bid_price);
   if (isNaN(bidPriceNum) || !isFinite(bidPriceNum) || bidPriceNum <= 0) {
     return res.status(400).json({ error: '出价金额必须是有效的正数' });
+  }
+  if (!Number.isInteger(item_id) && isNaN(parseInt(item_id))) {
+    return res.status(400).json({ error: '拍品ID必须是有效数字' });
+  }
+  if (!Number.isInteger(bidder_id) && isNaN(parseInt(bidder_id))) {
+    return res.status(400).json({ error: '竞买人ID必须是有效数字' });
   }
 
   db.serialize(() => {
@@ -123,7 +130,21 @@ router.post('/', (req, res) => {
 
 router.get('/', (req, res) => {
   const { page = 1, limit = 20, item_id, bidder_id, auction_id, is_valid } = req.query;
-  const offset = (page - 1) * limit;
+  
+  const pagination = validatePagination(page, limit);
+  if (!pagination.valid) {
+    return res.status(400).json({ error: pagination.error });
+  }
+  
+  if (item_id !== undefined && isNaN(parseInt(item_id))) {
+    return res.status(400).json({ error: 'item_id必须是有效数字' });
+  }
+  if (bidder_id !== undefined && isNaN(parseInt(bidder_id))) {
+    return res.status(400).json({ error: 'bidder_id必须是有效数字' });
+  }
+  if (auction_id !== undefined && isNaN(parseInt(auction_id))) {
+    return res.status(400).json({ error: 'auction_id必须是有效数字' });
+  }
   
   let query = `SELECT b.*, i.name as item_name, i.item_no, 
                bid.name as bidder_name, bid.phone, a.name as auction_name
@@ -135,15 +156,15 @@ router.get('/', (req, res) => {
   
   if (item_id) {
     conditions.push('b.item_id = ?');
-    params.push(item_id);
+    params.push(parseInt(item_id));
   }
   if (bidder_id) {
     conditions.push('b.bidder_id = ?');
-    params.push(bidder_id);
+    params.push(parseInt(bidder_id));
   }
   if (auction_id) {
     conditions.push('b.auction_id = ?');
-    params.push(auction_id);
+    params.push(parseInt(auction_id));
   }
   if (is_valid !== undefined) {
     conditions.push('b.is_valid = ?');
@@ -154,7 +175,7 @@ router.get('/', (req, res) => {
     query += ' WHERE ' + conditions.join(' AND ');
   }
   query += ' ORDER BY b.bid_time DESC LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), offset);
+  params.push(pagination.limit, pagination.offset);
 
   db.all(query, params, (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -165,7 +186,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page: pagination.page, limit: pagination.limit });
     });
   });
 });
@@ -186,64 +207,100 @@ router.get('/:id', (req, res) => {
   );
 });
 
-router.put('/:id/invalid', (req, res) => {
+router.put('/:id/invalid', async (req, res) => {
   const { reason } = req.body;
   if (!reason) {
     return res.status(400).json({ error: '作废旧因为必填项' });
   }
 
-  db.get('SELECT * FROM bids WHERE id = ?', [req.params.id], (err, bid) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (!bid) return res.status(404).json({ error: '出价记录不存在' });
-    if (bid.is_valid === 0) return res.status(400).json({ error: '该出价已作废' });
+  try {
+    const bid = await getAsync('SELECT * FROM bids WHERE id = ?', [req.params.id]);
+    if (!bid) {
+      return res.status(404).json({ error: '出价记录不存在' });
+    }
+    if (bid.is_valid === 0) {
+      return res.status(400).json({ error: '该出价已作废' });
+    }
 
-    db.serialize(() => {
-      db.run('BEGIN TRANSACTION');
+    await runAsync('BEGIN TRANSACTION');
 
-      db.run('UPDATE bids SET is_valid = 0, invalid_reason = ? WHERE id = ?',
-        [reason, req.params.id],
-        function(err) {
-          if (err) {
-            db.run('ROLLBACK');
-            return res.status(500).json({ error: err.message });
-          }
+    await runAsync('UPDATE bids SET is_valid = 0, invalid_reason = ? WHERE id = ?',
+      [reason, req.params.id]
+    );
 
-          db.get(`SELECT MAX(bid_price) as max_price FROM bids 
-                  WHERE item_id = ? AND is_valid = 1`,
-            [bid.item_id],
-            (err, result) => {
-              if (err) {
-                db.run('ROLLBACK');
-                return res.status(500).json({ error: err.message });
-              }
+    const maxBidResult = await getAsync(`SELECT bidder_id, bid_price FROM bids 
+            WHERE item_id = ? AND is_valid = 1 ORDER BY bid_price DESC LIMIT 1`,
+      [bid.item_id]
+    );
 
-              const new_current_price = result.max_price || 0;
-              db.run('UPDATE items SET current_price = ? WHERE id = ?',
-                [new_current_price, bid.item_id],
-                function(err) {
-                  if (err) {
-                    db.run('ROLLBACK');
-                    return res.status(500).json({ error: err.message });
-                  }
-                  db.run('COMMIT', (err) => {
-                    if (err) {
-                      db.run('ROLLBACK');
-                      return res.status(500).json({ error: err.message });
-                    }
-                    res.json({ 
-                      message: '出价已作废', 
-                      id: req.params.id, 
-                      new_current_price 
-                    });
-                  });
-                }
-              );
-            }
-          );
+    const item = await getAsync('SELECT * FROM items WHERE id = ?', [bid.item_id]);
+    if (!item) {
+      await runAsync('ROLLBACK');
+      return res.status(404).json({ error: '拍品不存在' });
+    }
+
+    let newCurrentPrice;
+    let newItemStatus;
+    let dealChanged = false;
+
+    if (maxBidResult && maxBidResult.bid_price !== null) {
+      newCurrentPrice = maxBidResult.bid_price;
+      
+      if (item.status === 'sold' || item.status === 'unsold') {
+        let meetsReserve = true;
+        if (item.reserve_price !== null && item.reserve_price !== undefined) {
+          meetsReserve = maxBidResult.bid_price >= item.reserve_price;
         }
-      );
+        const meetsStarting = maxBidResult.bid_price >= item.starting_price;
+        
+        if (meetsStarting && meetsReserve) {
+          await runAsync(`INSERT OR REPLACE INTO deals (item_id, bidder_id, auction_id, deal_price, status, payment_status, deposit_status)
+                  VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [bid.item_id, maxBidResult.bidder_id, bid.auction_id, maxBidResult.bid_price, 'success', 'unpaid', 'frozen']
+          );
+          newItemStatus = 'sold';
+          dealChanged = true;
+        } else {
+          await runAsync('DELETE FROM deals WHERE item_id = ?', [bid.item_id]);
+          newItemStatus = 'unsold';
+          newCurrentPrice = item.starting_price;
+          dealChanged = true;
+        }
+      } else {
+        newItemStatus = 'bidding';
+      }
+    } else {
+      newCurrentPrice = item.starting_price;
+      if (item.status === 'sold' || item.status === 'unsold') {
+        await runAsync('DELETE FROM deals WHERE item_id = ?', [bid.item_id]);
+        newItemStatus = 'unsold';
+        dealChanged = true;
+      } else {
+        newItemStatus = 'pending';
+      }
+    }
+
+    await runAsync('UPDATE items SET current_price = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      [newCurrentPrice, newItemStatus, bid.item_id]
+    );
+
+    await runAsync('COMMIT');
+
+    res.json({ 
+      message: '出价已作废', 
+      id: parseInt(req.params.id), 
+      new_current_price: newCurrentPrice,
+      item_status: newItemStatus,
+      deal_updated: dealChanged
     });
-  });
+  } catch (err) {
+    try {
+      await runAsync('ROLLBACK');
+    } catch (rollbackErr) {
+      console.error('Rollback error:', rollbackErr.message);
+    }
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 module.exports = router;
