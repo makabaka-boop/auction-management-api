@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
+const { validatePagination } = require('../utils/validator');
 
 router.use(auditLogger('bids'));
 
@@ -123,7 +124,13 @@ router.post('/', (req, res) => {
 
 router.get('/', (req, res) => {
   const { page = 1, limit = 20, item_id, bidder_id, auction_id, is_valid } = req.query;
-  const offset = (page - 1) * limit;
+  
+  const pagination = validatePagination(page, limit);
+  if (!pagination.valid) {
+    return res.status(400).json({ error: pagination.error });
+  }
+
+  const offset = (pagination.page - 1) * pagination.limit;
   
   let query = `SELECT b.*, i.name as item_name, i.item_no, 
                bid.name as bidder_name, bid.phone, a.name as auction_name
@@ -134,16 +141,28 @@ router.get('/', (req, res) => {
   let conditions = [];
   
   if (item_id) {
+    const itemIdNum = Number(item_id);
+    if (isNaN(itemIdNum) || itemIdNum <= 0) {
+      return res.status(400).json({ error: 'item_id 必须是有效的正整数' });
+    }
     conditions.push('b.item_id = ?');
-    params.push(item_id);
+    params.push(itemIdNum);
   }
   if (bidder_id) {
+    const bidderIdNum = Number(bidder_id);
+    if (isNaN(bidderIdNum) || bidderIdNum <= 0) {
+      return res.status(400).json({ error: 'bidder_id 必须是有效的正整数' });
+    }
     conditions.push('b.bidder_id = ?');
-    params.push(bidder_id);
+    params.push(bidderIdNum);
   }
   if (auction_id) {
+    const auctionIdNum = Number(auction_id);
+    if (isNaN(auctionIdNum) || auctionIdNum <= 0) {
+      return res.status(400).json({ error: 'auction_id 必须是有效的正整数' });
+    }
     conditions.push('b.auction_id = ?');
-    params.push(auction_id);
+    params.push(auctionIdNum);
   }
   if (is_valid !== undefined) {
     conditions.push('b.is_valid = ?');
@@ -154,7 +173,7 @@ router.get('/', (req, res) => {
     query += ' WHERE ' + conditions.join(' AND ');
   }
   query += ' ORDER BY b.bid_time DESC LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), offset);
+  params.push(pagination.limit, offset);
 
   db.all(query, params, (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -165,7 +184,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page: pagination.page, limit: pagination.limit });
     });
   });
 });
@@ -197,51 +216,144 @@ router.put('/:id/invalid', (req, res) => {
     if (!bid) return res.status(404).json({ error: '出价记录不存在' });
     if (bid.is_valid === 0) return res.status(400).json({ error: '该出价已作废' });
 
-    db.serialize(() => {
-      db.run('BEGIN TRANSACTION');
+    db.get('SELECT * FROM items WHERE id = ?', [bid.item_id], (err, item) => {
+      if (err) return res.status(500).json({ error: err.message });
+      if (!item) return res.status(404).json({ error: '拍品不存在' });
 
-      db.run('UPDATE bids SET is_valid = 0, invalid_reason = ? WHERE id = ?',
-        [reason, req.params.id],
-        function(err) {
-          if (err) {
-            db.run('ROLLBACK');
-            return res.status(500).json({ error: err.message });
-          }
+      db.get('SELECT status FROM auctions WHERE id = ?', [item.auction_id], (err, auction) => {
+        if (err) return res.status(500).json({ error: err.message });
+        if (!auction) return res.status(404).json({ error: '拍卖专场不存在' });
+        
+        const auctionEnded = auction.status === 'ended';
 
-          db.get(`SELECT MAX(bid_price) as max_price FROM bids 
-                  WHERE item_id = ? AND is_valid = 1`,
-            [bid.item_id],
-            (err, result) => {
+        db.serialize(() => {
+          db.run('BEGIN TRANSACTION');
+
+          db.run('UPDATE bids SET is_valid = 0, invalid_reason = ? WHERE id = ?',
+            [reason, req.params.id],
+            function(err) {
               if (err) {
                 db.run('ROLLBACK');
                 return res.status(500).json({ error: err.message });
               }
 
-              const new_current_price = result.max_price || 0;
-              db.run('UPDATE items SET current_price = ? WHERE id = ?',
-                [new_current_price, bid.item_id],
-                function(err) {
+              db.get(
+                `SELECT MAX(bid_price) as max_price, 
+                        (SELECT bidder_id FROM bids WHERE item_id = ? AND is_valid = 1 ORDER BY bid_price DESC LIMIT 1) as max_bidder_id
+                 FROM bids WHERE item_id = ? AND is_valid = 1`,
+                [bid.item_id, bid.item_id],
+                (err, result) => {
                   if (err) {
                     db.run('ROLLBACK');
                     return res.status(500).json({ error: err.message });
                   }
-                  db.run('COMMIT', (err) => {
-                    if (err) {
-                      db.run('ROLLBACK');
-                      return res.status(500).json({ error: err.message });
+
+                  const reservePrice = item.reserve_price !== null && item.reserve_price !== undefined
+                    ? item.reserve_price
+                    : item.starting_price;
+
+                  const hasValidBid = result.max_price && result.max_bidder_id;
+                  const meetsReserve = hasValidBid && result.max_price >= reservePrice;
+
+                  let new_current_price;
+                  let new_status;
+
+                  if (auctionEnded) {
+                    if (meetsReserve) {
+                      new_current_price = result.max_price;
+                      new_status = 'sold';
+                    } else {
+                      new_current_price = item.starting_price;
+                      new_status = 'unsold';
                     }
-                    res.json({ 
-                      message: '出价已作废', 
-                      id: req.params.id, 
-                      new_current_price 
-                    });
-                  });
+                  } else {
+                    if (hasValidBid) {
+                      new_current_price = result.max_price;
+                      new_status = 'bidding';
+                    } else {
+                      new_current_price = item.starting_price;
+                      new_status = 'pending';
+                    }
+                  }
+
+                  db.run(
+                    'UPDATE items SET current_price = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                    [new_current_price, new_status, bid.item_id],
+                    function(err) {
+                      if (err) {
+                        db.run('ROLLBACK');
+                        return res.status(500).json({ error: err.message });
+                      }
+
+                      db.get('SELECT * FROM deals WHERE item_id = ?', [bid.item_id], (err, deal) => {
+                        if (err) {
+                          db.run('ROLLBACK');
+                          return res.status(500).json({ error: err.message });
+                        }
+
+                        const finalizeCommit = () => {
+                          db.run('COMMIT', (err) => {
+                            if (err) {
+                              db.run('ROLLBACK');
+                              return res.status(500).json({ error: err.message });
+                            }
+                            res.json({ 
+                              message: '出价已作废', 
+                              id: req.params.id, 
+                              new_current_price,
+                              new_status
+                            });
+                          });
+                        };
+
+                        if (deal) {
+                          if (meetsReserve) {
+                            db.run(
+                              'UPDATE deals SET bidder_id = ?, deal_price = ?, updated_at = CURRENT_TIMESTAMP WHERE item_id = ?',
+                              [result.max_bidder_id, result.max_price, bid.item_id],
+                              function(err) {
+                                if (err) {
+                                  db.run('ROLLBACK');
+                                  return res.status(500).json({ error: err.message });
+                                }
+                                finalizeCommit();
+                              }
+                            );
+                          } else {
+                            db.run('DELETE FROM deals WHERE item_id = ?', [bid.item_id], function(err) {
+                              if (err) {
+                                db.run('ROLLBACK');
+                                return res.status(500).json({ error: err.message });
+                              }
+                              finalizeCommit();
+                            });
+                          }
+                        } else {
+                          if (auctionEnded && meetsReserve) {
+                            db.run(
+                              'INSERT INTO deals (item_id, bidder_id, auction_id, deal_price, status) VALUES (?, ?, ?, ?, ?)',
+                              [bid.item_id, result.max_bidder_id, item.auction_id, result.max_price, 'success'],
+                              function(err) {
+                                if (err) {
+                                  db.run('ROLLBACK');
+                                  return res.status(500).json({ error: err.message });
+                                }
+                                finalizeCommit();
+                              }
+                            );
+                          } else {
+                            finalizeCommit();
+                          }
+                        }
+                      });
+                    }
+                  );
                 }
               );
             }
           );
-        }
-      );
+        });
+      });
     });
   });
 });
