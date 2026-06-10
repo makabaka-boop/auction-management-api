@@ -2,31 +2,47 @@ const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
+const { validatePagination, validateStatus, VALID_ITEM_STATUSES, validatePositiveNumber, validateNonNegativeNumber } = require('../utils/validator');
 
 router.use(auditLogger('items'));
 
 router.get('/', (req, res) => {
   const { page = 1, limit = 20, auction_id, status } = req.query;
-  const offset = (page - 1) * limit;
+  
+  const pagination = validatePagination(page, limit);
+  if (!pagination.valid) {
+    return res.status(400).json({ error: pagination.error });
+  }
+  
+  const statusCheck = validateStatus(status, VALID_ITEM_STATUSES, '拍品状态');
+  if (!statusCheck.valid) {
+    return res.status(400).json({ error: statusCheck.error });
+  }
+
+  const offset = (pagination.page - 1) * pagination.limit;
   
   let query = 'SELECT * FROM items';
   let params = [];
   let conditions = [];
   
   if (auction_id) {
+    const auctionIdNum = Number(auction_id);
+    if (isNaN(auctionIdNum) || auctionIdNum <= 0) {
+      return res.status(400).json({ error: 'auction_id 必须是有效的正整数' });
+    }
     conditions.push('auction_id = ?');
-    params.push(auction_id);
+    params.push(auctionIdNum);
   }
-  if (status) {
+  if (statusCheck.value) {
     conditions.push('status = ?');
-    params.push(status);
+    params.push(statusCheck.value);
   }
   
   if (conditions.length > 0) {
     query += ' WHERE ' + conditions.join(' AND ');
   }
   query += ' ORDER BY created_at DESC LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), offset);
+  params.push(pagination.limit, offset);
 
   db.all(query, params, (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -37,7 +53,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page: pagination.page, limit: pagination.limit });
     });
   });
 });
@@ -52,6 +68,35 @@ router.get('/:id', (req, res) => {
 
 router.put('/:id', (req, res) => {
   const { item_no, name, description, starting_price, reserve_price, bid_increment, status, image_url } = req.body;
+  
+  if (starting_price !== undefined && starting_price !== null) {
+    const priceCheck = validatePositiveNumber(starting_price, '起拍价');
+    if (!priceCheck.valid) {
+      return res.status(400).json({ error: priceCheck.error });
+    }
+  }
+  
+  if (bid_increment !== undefined && bid_increment !== null) {
+    const incrementCheck = validatePositiveNumber(bid_increment, '加价阶梯');
+    if (!incrementCheck.valid) {
+      return res.status(400).json({ error: incrementCheck.error });
+    }
+  }
+  
+  if (reserve_price !== undefined && reserve_price !== null && reserve_price !== '') {
+    const reserveCheck = validatePositiveNumber(reserve_price, '保留价');
+    if (!reserveCheck.valid) {
+      return res.status(400).json({ error: reserveCheck.error });
+    }
+  }
+  
+  if (status !== undefined) {
+    const statusCheck = validateStatus(status, VALID_ITEM_STATUSES, '拍品状态');
+    if (!statusCheck.valid) {
+      return res.status(400).json({ error: statusCheck.error });
+    }
+  }
+  
   db.run(`UPDATE items SET item_no = COALESCE(?, item_no), name = COALESCE(?, name),
           description = COALESCE(?, description), starting_price = COALESCE(?, starting_price),
           reserve_price = COALESCE(?, reserve_price), bid_increment = COALESCE(?, bid_increment),

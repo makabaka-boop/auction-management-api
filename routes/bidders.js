@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
+const { validatePagination, validateStatus, VALID_BIDDER_STATUSES } = require('../utils/validator');
 
 router.use(auditLogger('bidders'));
 
@@ -27,24 +28,35 @@ router.post('/', (req, res) => {
 
 router.get('/', (req, res) => {
   const { page = 1, limit = 20, status } = req.query;
-  const offset = (page - 1) * limit;
+  
+  const pagination = validatePagination(page, limit);
+  if (!pagination.valid) {
+    return res.status(400).json({ error: pagination.error });
+  }
+  
+  const statusCheck = validateStatus(status, VALID_BIDDER_STATUSES, '竞买人状态');
+  if (!statusCheck.valid) {
+    return res.status(400).json({ error: statusCheck.error });
+  }
+
+  const offset = (pagination.page - 1) * pagination.limit;
   
   let query = 'SELECT * FROM bidders';
   let params = [];
-  if (status) {
+  if (statusCheck.value) {
     query += ' WHERE status = ?';
-    params.push(status);
+    params.push(statusCheck.value);
   }
   query += ' ORDER BY created_at DESC LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), offset);
+  params.push(pagination.limit, offset);
 
   db.all(query, params, (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
-    db.get('SELECT COUNT(*) as total FROM bidders' + (status ? ' WHERE status = ?' : ''), 
-      status ? [status] : [], 
+    db.get('SELECT COUNT(*) as total FROM bidders' + (statusCheck.value ? ' WHERE status = ?' : ''), 
+      statusCheck.value ? [statusCheck.value] : [], 
       (err, count) => {
         if (err) return res.status(500).json({ error: err.message });
-        res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+        res.json({ data: rows, total: count.total, page: pagination.page, limit: pagination.limit });
       }
     );
   });
@@ -60,6 +72,14 @@ router.get('/:id', (req, res) => {
 
 router.put('/:id', (req, res) => {
   const { name, phone, id_card, address, status } = req.body;
+  
+  if (status !== undefined) {
+    const statusCheck = validateStatus(status, VALID_BIDDER_STATUSES, '竞买人状态');
+    if (!statusCheck.valid) {
+      return res.status(400).json({ error: statusCheck.error });
+    }
+  }
+  
   db.run(`UPDATE bidders SET name = COALESCE(?, name), phone = COALESCE(?, phone), 
           id_card = COALESCE(?, id_card), address = COALESCE(?, address), 
           status = COALESCE(?, status), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,

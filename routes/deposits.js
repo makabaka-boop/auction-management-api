@@ -3,6 +3,7 @@ const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
 const { syncSettlement } = require('../middleware/settlement');
+const { validatePagination, validateStatus, VALID_DEPOSIT_STATUSES, validatePositiveNumber } = require('../utils/validator');
 
 router.use(auditLogger('deposits'));
 
@@ -48,7 +49,18 @@ router.post('/', (req, res) => {
 
 router.get('/', (req, res) => {
   const { page = 1, limit = 20, bidder_id, auction_id, status } = req.query;
-  const offset = (page - 1) * limit;
+  
+  const pagination = validatePagination(page, limit);
+  if (!pagination.valid) {
+    return res.status(400).json({ error: pagination.error });
+  }
+  
+  const statusCheck = validateStatus(status, VALID_DEPOSIT_STATUSES, '保证金状态');
+  if (!statusCheck.valid) {
+    return res.status(400).json({ error: statusCheck.error });
+  }
+
+  const offset = (pagination.page - 1) * pagination.limit;
   
   let query = `SELECT d.*, b.name as bidder_name, b.phone, a.name as auction_name, a.session_no 
                FROM deposits d JOIN bidders b ON d.bidder_id = b.id 
@@ -57,23 +69,31 @@ router.get('/', (req, res) => {
   let conditions = [];
   
   if (bidder_id) {
+    const bidderIdNum = Number(bidder_id);
+    if (isNaN(bidderIdNum) || bidderIdNum <= 0) {
+      return res.status(400).json({ error: 'bidder_id 必须是有效的正整数' });
+    }
     conditions.push('d.bidder_id = ?');
-    params.push(bidder_id);
+    params.push(bidderIdNum);
   }
   if (auction_id) {
+    const auctionIdNum = Number(auction_id);
+    if (isNaN(auctionIdNum) || auctionIdNum <= 0) {
+      return res.status(400).json({ error: 'auction_id 必须是有效的正整数' });
+    }
     conditions.push('d.auction_id = ?');
-    params.push(auction_id);
+    params.push(auctionIdNum);
   }
-  if (status) {
+  if (statusCheck.value) {
     conditions.push('d.status = ?');
-    params.push(status);
+    params.push(statusCheck.value);
   }
   
   if (conditions.length > 0) {
     query += ' WHERE ' + conditions.join(' AND ');
   }
   query += ' ORDER BY d.created_at DESC LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), offset);
+  params.push(pagination.limit, offset);
 
   db.all(query, params, (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -84,7 +104,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page: pagination.page, limit: pagination.limit });
     });
   });
 });
@@ -114,12 +134,12 @@ router.post('/:id/refund', (req, res) => {
     if (deposit.status === 'deducted') return res.status(400).json({ error: '该保证金已被扣除，无法退还' });
 
     db.get(`SELECT COUNT(*) as count FROM deals 
-            WHERE bidder_id = ? AND auction_id = ? AND is_default = 0`,
+            WHERE bidder_id = ? AND auction_id = ? AND is_default = 0 AND payment_status != 'paid'`,
       [deposit.bidder_id, deposit.auction_id],
       (err, result) => {
         if (err) return res.status(500).json({ error: err.message });
         if (result.count > 0) {
-          return res.status(400).json({ error: '该竞买人在本场有成交记录，需先完成付款或标记违约后才能处理保证金' });
+          return res.status(400).json({ error: '该竞买人在本场存在未付款的成交记录，需先完成付款或标记违约后才能处理保证金' });
         }
         
         db.run(`UPDATE deposits SET status = ?, refund_time = COALESCE(?, CURRENT_TIMESTAMP), 

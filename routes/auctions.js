@@ -3,6 +3,7 @@ const router = express.Router();
 const db = require('../database');
 const { auditLogger, logManual } = require('../middleware/audit');
 const { syncSettlement } = require('../middleware/settlement');
+const { validatePagination, validateStatus, VALID_AUCTION_STATUSES, validatePositiveNumber, validateNonNegativeNumber } = require('../utils/validator');
 
 router.use(auditLogger('auctions'));
 
@@ -29,24 +30,35 @@ router.post('/', (req, res) => {
 
 router.get('/', (req, res) => {
   const { page = 1, limit = 20, status } = req.query;
-  const offset = (page - 1) * limit;
+  
+  const pagination = validatePagination(page, limit);
+  if (!pagination.valid) {
+    return res.status(400).json({ error: pagination.error });
+  }
+  
+  const statusCheck = validateStatus(status, VALID_AUCTION_STATUSES, '专场状态');
+  if (!statusCheck.valid) {
+    return res.status(400).json({ error: statusCheck.error });
+  }
+
+  const offset = (pagination.page - 1) * pagination.limit;
   
   let query = 'SELECT * FROM auctions';
   let params = [];
-  if (status) {
+  if (statusCheck.value) {
     query += ' WHERE status = ?';
-    params.push(status);
+    params.push(statusCheck.value);
   }
   query += ' ORDER BY created_at DESC LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), offset);
+  params.push(pagination.limit, offset);
 
   db.all(query, params, (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
-    db.get('SELECT COUNT(*) as total FROM auctions' + (status ? ' WHERE status = ?' : ''), 
-      status ? [status] : [], 
+    db.get('SELECT COUNT(*) as total FROM auctions' + (statusCheck.value ? ' WHERE status = ?' : ''), 
+      statusCheck.value ? [statusCheck.value] : [], 
       (err, count) => {
         if (err) return res.status(500).json({ error: err.message });
-        res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+        res.json({ data: rows, total: count.total, page: pagination.page, limit: pagination.limit });
       }
     );
   });
@@ -62,6 +74,14 @@ router.get('/:id', (req, res) => {
 
 router.put('/:id', (req, res) => {
   const { name, session_no, start_time, end_time, location, description, status } = req.body;
+  
+  if (status !== undefined) {
+    const statusCheck = validateStatus(status, VALID_AUCTION_STATUSES, '专场状态');
+    if (!statusCheck.valid) {
+      return res.status(400).json({ error: statusCheck.error });
+    }
+  }
+  
   db.run(`UPDATE auctions SET name = COALESCE(?, name), session_no = COALESCE(?, session_no),
           start_time = COALESCE(?, start_time), end_time = COALESCE(?, end_time),
           location = COALESCE(?, location), description = COALESCE(?, description),
@@ -149,68 +169,121 @@ router.get('/:id/items', (req, res) => {
 router.post('/:id/end', (req, res) => {
   const auction_id = req.params.id;
 
-  db.serialize(() => {
-    db.run('BEGIN TRANSACTION');
+  db.get('SELECT * FROM auctions WHERE id = ?', [auction_id], (err, auction) => {
+    if (err) return res.status(500).json({ error: err.message });
+    if (!auction) return res.status(404).json({ error: '拍卖专场不存在' });
+    if (auction.status === 'ended') {
+      return res.status(400).json({ error: '该拍卖已结束，不能重复结束' });
+    }
 
-    db.run('UPDATE auctions SET status = ? WHERE id = ?', ['ended', auction_id], function(err) {
-      if (err) {
-        db.run('ROLLBACK');
-        return res.status(500).json({ error: err.message });
-      }
-      if (this.changes === 0) {
-        db.run('ROLLBACK');
-        return res.status(404).json({ error: '拍卖专场不存在' });
-      }
+    db.serialize(() => {
+      db.run('BEGIN TRANSACTION');
 
-      db.all(`SELECT i.*, 
-              (SELECT bidder_id FROM bids WHERE item_id = i.id AND is_valid = 1 ORDER BY bid_price DESC LIMIT 1) as winner_id,
-              (SELECT bid_price FROM bids WHERE item_id = i.id AND is_valid = 1 ORDER BY bid_price DESC LIMIT 1) as final_price
-              FROM items i WHERE i.auction_id = ?`,
-        [auction_id],
-        (err, items) => {
-          if (err) {
-            db.run('ROLLBACK');
-            return res.status(500).json({ error: err.message });
-          }
-
-          let completed = 0;
-          const total = items.length;
-          if (total === 0) {
-            db.run('COMMIT');
-            logManual('end_auction', 'auctions', { auction_id, items_count: 0 });
-            return res.json({ message: '拍卖已结束，无成交拍品' });
-          }
-
-          items.forEach((item, index) => {
-            if (item.winner_id && item.final_price >= item.starting_price) {
-              db.run(`INSERT OR REPLACE INTO deals (item_id, bidder_id, auction_id, deal_price, status) 
-                      VALUES (?, ?, ?, ?, ?)`,
-                [item.id, item.winner_id, auction_id, item.final_price, 'success'],
-                (err) => {
-                  if (err) console.error('Create deal error:', err);
-                  db.run('UPDATE items SET status = ? WHERE id = ?', ['sold', item.id]);
-                }
-              );
-            } else {
-              db.run('UPDATE items SET status = ? WHERE id = ?', ['unsold', item.id]);
-            }
-
-            if (++completed === total) {
-              db.run('COMMIT', (err) => {
-                if (err) {
-                  db.run('ROLLBACK');
-                  return res.status(500).json({ error: err.message });
-                }
-                logManual('end_auction', 'auctions', { auction_id, items_count: total });
-                syncSettlement(auction_id, (syncErr) => {
-                  if (syncErr) console.error('Sync settlement error:', syncErr.message);
-                });
-                res.json({ message: '拍卖已结束，成交记录已生成', items_count: total });
-              });
-            }
-          });
+      db.run('UPDATE auctions SET status = ? WHERE id = ?', ['ended', auction_id], function(err) {
+        if (err) {
+          db.run('ROLLBACK');
+          return res.status(500).json({ error: err.message });
         }
-      );
+        if (this.changes === 0) {
+          db.run('ROLLBACK');
+          return res.status(404).json({ error: '拍卖专场不存在' });
+        }
+
+        db.all(`SELECT i.*, 
+                (SELECT bidder_id FROM bids WHERE item_id = i.id AND is_valid = 1 ORDER BY bid_price DESC LIMIT 1) as winner_id,
+                (SELECT bid_price FROM bids WHERE item_id = i.id AND is_valid = 1 ORDER BY bid_price DESC LIMIT 1) as final_price
+                FROM items i WHERE i.auction_id = ?`,
+          [auction_id],
+          (err, items) => {
+            if (err) {
+              db.run('ROLLBACK');
+              return res.status(500).json({ error: err.message });
+            }
+
+            const total = items.length;
+            if (total === 0) {
+              db.run('COMMIT', (commitErr) => {
+                if (commitErr) {
+                  db.run('ROLLBACK');
+                  return res.status(500).json({ error: commitErr.message });
+                }
+                logManual('end_auction', 'auctions', { auction_id, items_count: 0 });
+                return res.json({ message: '拍卖已结束，无成交拍品' });
+              });
+              return;
+            }
+
+            let completed = 0;
+            let hasError = false;
+            let errorMessage = '';
+
+            const checkComplete = () => {
+              if (hasError) return;
+              if (++completed === total) {
+                db.run('COMMIT', (commitErr) => {
+                  if (commitErr) {
+                    db.run('ROLLBACK');
+                    return res.status(500).json({ error: commitErr.message });
+                  }
+                  logManual('end_auction', 'auctions', { auction_id, items_count: total });
+                  syncSettlement(auction_id, (syncErr) => {
+                    if (syncErr) console.error('Sync settlement error:', syncErr.message);
+                  });
+                  res.json({ message: '拍卖已结束，成交记录已生成', items_count: total });
+                });
+              }
+            };
+
+            items.forEach((item) => {
+              if (hasError) return;
+
+              const reservePrice = item.reserve_price !== null && item.reserve_price !== undefined 
+                ? item.reserve_price 
+                : item.starting_price;
+
+              if (item.winner_id && item.final_price >= reservePrice) {
+                db.run(`INSERT OR REPLACE INTO deals (item_id, bidder_id, auction_id, deal_price, status) 
+                        VALUES (?, ?, ?, ?, ?)`,
+                  [item.id, item.winner_id, auction_id, item.final_price, 'success'],
+                  (insertErr) => {
+                    if (insertErr) {
+                      hasError = true;
+                      errorMessage = insertErr.message;
+                      db.run('ROLLBACK');
+                      return res.status(500).json({ error: errorMessage });
+                    }
+                    db.run('UPDATE items SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', 
+                      ['sold', item.id], 
+                      (updateErr) => {
+                        if (updateErr) {
+                          hasError = true;
+                          errorMessage = updateErr.message;
+                          db.run('ROLLBACK');
+                          return res.status(500).json({ error: errorMessage });
+                        }
+                        checkComplete();
+                      }
+                    );
+                  }
+                );
+              } else {
+                db.run('UPDATE items SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', 
+                  ['unsold', item.id], 
+                  (updateErr) => {
+                    if (updateErr) {
+                      hasError = true;
+                      errorMessage = updateErr.message;
+                      db.run('ROLLBACK');
+                      return res.status(500).json({ error: errorMessage });
+                    }
+                    checkComplete();
+                  }
+                );
+              }
+            });
+          }
+        );
+      });
     });
   });
 });

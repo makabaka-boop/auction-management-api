@@ -1,4 +1,5 @@
 const db = require('../database');
+const { maskSensitiveData } = require('../utils/validator');
 
 const auditLogger = (moduleName) => {
   return (req, res, next) => {
@@ -11,16 +12,19 @@ const auditLogger = (moduleName) => {
     };
 
     res.on('finish', () => {
+      const maskedRequest = maskSensitiveData(req.body);
+      const maskedResponse = maskSensitiveData(responseBody);
+      
       const log = {
         action: req.method + ' ' + req.path,
         module: moduleName,
         operator: req.headers['x-operator'] || 'system',
         ip_address: req.ip || req.connection.remoteAddress,
         user_agent: req.headers['user-agent'],
-        request_data: JSON.stringify(req.body),
-        response_data: responseBody,
+        request_data: typeof maskedRequest === 'string' ? maskedRequest : JSON.stringify(maskedRequest),
+        response_data: typeof maskedResponse === 'string' ? maskedResponse : JSON.stringify(maskedResponse),
         status: res.statusCode >= 200 && res.statusCode < 400 ? 'success' : 'failed',
-        error_message: res.statusCode >= 400 ? responseBody : null
+        error_message: res.statusCode >= 400 ? (typeof maskedResponse === 'string' ? maskedResponse : JSON.stringify(maskedResponse)) : null
       };
 
       db.run(`INSERT INTO audit_logs 
@@ -40,8 +44,9 @@ const auditLogger = (moduleName) => {
 
 const logManual = (action, module, data = {}) => {
   return new Promise((resolve, reject) => {
+    const maskedData = maskSensitiveData(data);
     db.run(`INSERT INTO audit_logs (action, module, request_data, status) VALUES (?, ?, ?, ?)`,
-      [action, module, JSON.stringify(data), 'success'],
+      [action, module, JSON.stringify(maskedData), 'success'],
       function(err) {
         if (err) reject(err);
         else resolve(this.lastID);
