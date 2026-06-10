@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
+const { validatePagination } = require('../middleware/validator');
 
 router.use(auditLogger('bids'));
 
@@ -121,8 +122,8 @@ router.post('/', (req, res) => {
   });
 });
 
-router.get('/', (req, res) => {
-  const { page = 1, limit = 20, item_id, bidder_id, auction_id, is_valid } = req.query;
+router.get('/', validatePagination, (req, res) => {
+  const { page, limit, item_id, bidder_id, auction_id, is_valid } = req.query;
   const offset = (page - 1) * limit;
   
   let query = `SELECT b.*, i.name as item_name, i.item_no, 
@@ -165,7 +166,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page, limit });
     });
   });
 });
@@ -208,7 +209,7 @@ router.put('/:id/invalid', (req, res) => {
             return res.status(500).json({ error: err.message });
           }
 
-          db.get(`SELECT MAX(bid_price) as max_price FROM bids 
+          db.get(`SELECT COUNT(*) as valid_count, MAX(bid_price) as max_price FROM bids 
                   WHERE item_id = ? AND is_valid = 1`,
             [bid.item_id],
             (err, result) => {
@@ -217,27 +218,173 @@ router.put('/:id/invalid', (req, res) => {
                 return res.status(500).json({ error: err.message });
               }
 
-              const new_current_price = result.max_price || 0;
-              db.run('UPDATE items SET current_price = ? WHERE id = ?',
-                [new_current_price, bid.item_id],
-                function(err) {
+              const validCount = result.valid_count || 0;
+              const newCurrentPrice = result.max_price || 0;
+
+              db.get('SELECT i.*, a.status as auction_status FROM items i JOIN auctions a ON i.auction_id = a.id WHERE i.id = ?', [bid.item_id], (err, item) => {
+                if (err) {
+                  db.run('ROLLBACK');
+                  return res.status(500).json({ error: err.message });
+                }
+
+                let newItemStatus;
+                let finalCurrentPrice;
+
+                if (validCount === 0) {
+                  newItemStatus = item.auction_status === 'ended' ? 'unsold' : 'pending';
+                  finalCurrentPrice = item.starting_price;
+                } else {
+                  newItemStatus = item.status;
+                  finalCurrentPrice = newCurrentPrice;
+                }
+
+                const updateItemAndDeal = (dealCallback) => {
+                  db.run('UPDATE items SET current_price = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                    [finalCurrentPrice, newItemStatus, bid.item_id],
+                    function(err) {
+                      if (err) {
+                        db.run('ROLLBACK');
+                        return res.status(500).json({ error: err.message });
+                      }
+                      dealCallback();
+                    }
+                  );
+                };
+
+                db.get('SELECT * FROM deals WHERE item_id = ?', [bid.item_id], (err, deal) => {
                   if (err) {
                     db.run('ROLLBACK');
                     return res.status(500).json({ error: err.message });
                   }
-                  db.run('COMMIT', (err) => {
-                    if (err) {
-                      db.run('ROLLBACK');
-                      return res.status(500).json({ error: err.message });
-                    }
-                    res.json({ 
-                      message: '出价已作废', 
-                      id: req.params.id, 
-                      new_current_price 
+
+                  if (deal && validCount === 0) {
+                    db.run('DELETE FROM deals WHERE item_id = ?', [bid.item_id], function(err) {
+                      if (err) {
+                        db.run('ROLLBACK');
+                        return res.status(500).json({ error: err.message });
+                      }
+                      updateItemAndDeal(() => {
+                        db.run('COMMIT', (err) => {
+                          if (err) {
+                            db.run('ROLLBACK');
+                            return res.status(500).json({ error: err.message });
+                          }
+                          res.json({
+                            message: '出价已作废，因无有效出价，成交记录已撤销，拍品状态已回退',
+                            id: req.params.id,
+                            new_current_price: finalCurrentPrice,
+                            new_item_status: newItemStatus,
+                            deal_removed: true
+                          });
+                        });
+                      });
                     });
-                  });
-                }
-              );
+                  } else if (deal && deal.bidder_id === bid.bidder_id && deal.deal_price === bid.bid_price) {
+                    db.get(`SELECT bidder_id, bid_price FROM bids 
+                            WHERE item_id = ? AND is_valid = 1 
+                            ORDER BY bid_price DESC LIMIT 1`,
+                      [bid.item_id],
+                      (err, newWinner) => {
+                        if (err) {
+                          db.run('ROLLBACK');
+                          return res.status(500).json({ error: err.message });
+                        }
+
+                        if (newWinner) {
+                          const effectiveReserve = item.reserve_price != null ? item.reserve_price : item.starting_price;
+                          if (newWinner.bid_price >= effectiveReserve) {
+                            db.run(`UPDATE deals SET bidder_id = ?, deal_price = ?, updated_at = CURRENT_TIMESTAMP 
+                                    WHERE item_id = ?`,
+                              [newWinner.bidder_id, newWinner.bid_price, bid.item_id],
+                              function(err) {
+                                if (err) {
+                                  db.run('ROLLBACK');
+                                  return res.status(500).json({ error: err.message });
+                                }
+                                updateItemAndDeal(() => {
+                                  db.run('COMMIT', (err) => {
+                                    if (err) {
+                                      db.run('ROLLBACK');
+                                      return res.status(500).json({ error: err.message });
+                                    }
+                                    res.json({
+                                      message: '出价已作废，成交记录已更新为新的最高有效出价',
+                                      id: req.params.id,
+                                      new_current_price: finalCurrentPrice,
+                                      new_item_status: newItemStatus,
+                                      deal_updated: true
+                                    });
+                                  });
+                                });
+                              }
+                            );
+                          } else {
+                            db.run('DELETE FROM deals WHERE item_id = ?', [bid.item_id], function(err) {
+                              if (err) {
+                                db.run('ROLLBACK');
+                                return res.status(500).json({ error: err.message });
+                              }
+                              db.run('UPDATE items SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                                ['unsold', bid.item_id], function(err) {
+                                  if (err) {
+                                    db.run('ROLLBACK');
+                                    return res.status(500).json({ error: err.message });
+                                  }
+                                  updateItemAndDeal(() => {
+                                    db.run('COMMIT', (err) => {
+                                      if (err) {
+                                        db.run('ROLLBACK');
+                                        return res.status(500).json({ error: err.message });
+                                      }
+                                      res.json({
+                                        message: '出价已作废，新最高出价未达保留价，成交记录已撤销',
+                                        id: req.params.id,
+                                        new_current_price: finalCurrentPrice,
+                                        new_item_status: 'unsold',
+                                        deal_removed: true
+                                      });
+                                    });
+                                  });
+                                }
+                              );
+                            });
+                          }
+                        } else {
+                          updateItemAndDeal(() => {
+                            db.run('COMMIT', (err) => {
+                              if (err) {
+                                db.run('ROLLBACK');
+                                return res.status(500).json({ error: err.message });
+                              }
+                              res.json({
+                                message: '出价已作废',
+                                id: req.params.id,
+                                new_current_price: finalCurrentPrice,
+                                new_item_status: newItemStatus
+                              });
+                            });
+                          });
+                        }
+                      }
+                    );
+                  } else {
+                    updateItemAndDeal(() => {
+                      db.run('COMMIT', (err) => {
+                        if (err) {
+                          db.run('ROLLBACK');
+                          return res.status(500).json({ error: err.message });
+                        }
+                        res.json({
+                          message: '出价已作废',
+                          id: req.params.id,
+                          new_current_price: finalCurrentPrice,
+                          new_item_status: newItemStatus
+                        });
+                      });
+                    });
+                  }
+                });
+              });
             }
           );
         }

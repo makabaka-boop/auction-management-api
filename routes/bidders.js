@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
+const { validatePagination, validateStatus, VALID_BIDDER_STATUSES } = require('../middleware/validator');
 
 router.use(auditLogger('bidders'));
 
@@ -25,8 +26,12 @@ router.post('/', (req, res) => {
   );
 });
 
-router.get('/', (req, res) => {
-  const { page = 1, limit = 20, status } = req.query;
+router.get('/', validatePagination, (req, res) => {
+  const { page, limit, status } = req.query;
+
+  const statusErr = validateStatus(status, VALID_BIDDER_STATUSES, 'status');
+  if (statusErr) return res.status(400).json({ error: statusErr });
+
   const offset = (page - 1) * limit;
   
   let query = 'SELECT * FROM bidders';
@@ -60,6 +65,10 @@ router.get('/:id', (req, res) => {
 
 router.put('/:id', (req, res) => {
   const { name, phone, id_card, address, status } = req.body;
+
+  const statusErr = validateStatus(status, VALID_BIDDER_STATUSES, 'status');
+  if (statusErr) return res.status(400).json({ error: statusErr });
+
   db.run(`UPDATE bidders SET name = COALESCE(?, name), phone = COALESCE(?, phone), 
           id_card = COALESCE(?, id_card), address = COALESCE(?, address), 
           status = COALESCE(?, status), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,

@@ -2,11 +2,12 @@ const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const { auditLogger } = require('../middleware/audit');
+const { validatePagination } = require('../middleware/validator');
 
 router.use(auditLogger('audit'));
 
-router.get('/', (req, res) => {
-  const { page = 1, limit = 20, module, action, status, start_date, end_date } = req.query;
+router.get('/', validatePagination, (req, res) => {
+  const { page, limit, module, action, status, start_date, end_date } = req.query;
   const offset = (page - 1) * limit;
   
   let query = 'SELECT * FROM audit_logs';
@@ -49,7 +50,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page, limit });
     });
   });
 });

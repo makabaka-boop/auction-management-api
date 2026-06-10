@@ -3,11 +3,16 @@ const router = express.Router();
 const db = require('../database');
 const { auditLogger, logManual } = require('../middleware/audit');
 const { syncSettlement } = require('../middleware/settlement');
+const { validatePagination, validateStatus, VALID_DEAL_STATUSES, VALID_PAYMENT_STATUSES } = require('../middleware/validator');
 
 router.use(auditLogger('deals'));
 
-router.get('/', (req, res) => {
-  const { page = 1, limit = 20, auction_id, bidder_id, is_default, status } = req.query;
+router.get('/', validatePagination, (req, res) => {
+  const { page, limit, auction_id, bidder_id, is_default, status } = req.query;
+
+  const statusErr = validateStatus(status, VALID_DEAL_STATUSES, 'status');
+  if (statusErr) return res.status(400).json({ error: statusErr });
+
   const offset = (page - 1) * limit;
   
   let query = `SELECT d.*, b.name as bidder_name, b.phone, b.id_card,
@@ -51,7 +56,7 @@ router.get('/', (req, res) => {
     }
     db.get(countQuery, params.slice(0, -2), (err, count) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ data: rows, total: count.total, page: parseInt(page), limit: parseInt(limit) });
+      res.json({ data: rows, total: count.total, page, limit });
     });
   });
 });
@@ -82,29 +87,71 @@ router.put('/:id/payment', (req, res) => {
     return res.status(400).json({ error: '无效的付款状态' });
   }
 
-  db.get('SELECT auction_id FROM deals WHERE id = ?', [req.params.id], (err, deal) => {
+  db.get('SELECT * FROM deals WHERE id = ?', [req.params.id], (err, deal) => {
     if (err) return res.status(500).json({ error: err.message });
     if (!deal) return res.status(404).json({ error: '成交记录不存在' });
 
-    db.run(`UPDATE deals SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-      [payment_status, req.params.id],
-      function(err) {
-        if (err) return res.status(500).json({ error: err.message });
-        
-        if (payment_status === 'paid') {
-          db.run(`UPDATE deals SET deposit_status = 'released' WHERE id = ?`, [req.params.id]);
-        }
+    db.serialize(() => {
+      db.run('BEGIN TRANSACTION');
 
-        logManual('update_payment', 'deals', { deal_id: req.params.id, payment_status });
-        syncSettlement(deal.auction_id, (syncErr) => {
-          if (syncErr) console.error('Sync settlement error:', syncErr.message);
-        });
-        
-        db.get('SELECT * FROM deals WHERE id = ?', [req.params.id], (err, row) => {
-          res.json(row);
-        });
-      }
-    );
+      db.run(`UPDATE deals SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        [payment_status, req.params.id],
+        function(err) {
+          if (err) {
+            db.run('ROLLBACK');
+            return res.status(500).json({ error: err.message });
+          }
+
+          if (payment_status === 'paid') {
+            db.run(`UPDATE deals SET deposit_status = 'released', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+              [req.params.id], function(err) {
+                if (err) {
+                  db.run('ROLLBACK');
+                  return res.status(500).json({ error: err.message });
+                }
+
+                db.run(`UPDATE deposits SET status = 'released', updated_at = CURRENT_TIMESTAMP
+                        WHERE bidder_id = ? AND auction_id = ? AND status = 'paid'`,
+                  [deal.bidder_id, deal.auction_id], function(err) {
+                    if (err) {
+                      db.run('ROLLBACK');
+                      return res.status(500).json({ error: err.message });
+                    }
+                    db.run('COMMIT', (err) => {
+                      if (err) {
+                        db.run('ROLLBACK');
+                        return res.status(500).json({ error: err.message });
+                      }
+                      logManual('update_payment', 'deals', { deal_id: req.params.id, payment_status });
+                      syncSettlement(deal.auction_id, (syncErr) => {
+                        if (syncErr) console.error('Sync settlement error:', syncErr.message);
+                      });
+                      db.get('SELECT * FROM deals WHERE id = ?', [req.params.id], (err, row) => {
+                        res.json(row);
+                      });
+                    });
+                  }
+                );
+              }
+            );
+          } else {
+            db.run('COMMIT', (err) => {
+              if (err) {
+                db.run('ROLLBACK');
+                return res.status(500).json({ error: err.message });
+              }
+              logManual('update_payment', 'deals', { deal_id: req.params.id, payment_status });
+              syncSettlement(deal.auction_id, (syncErr) => {
+                if (syncErr) console.error('Sync settlement error:', syncErr.message);
+              });
+              db.get('SELECT * FROM deals WHERE id = ?', [req.params.id], (err, row) => {
+                res.json(row);
+              });
+            });
+          }
+        }
+      );
+    });
   });
 });
 
@@ -187,6 +234,9 @@ router.post('/release-deposits/:auction_id', (req, res) => {
 
         if (exclude_winners) {
           query += ` AND bidder_id NOT IN (SELECT bidder_id FROM deals WHERE auction_id = ? AND is_default = 0)`;
+          params.push(auction_id);
+        } else {
+          query += ` AND bidder_id NOT IN (SELECT bidder_id FROM deals WHERE auction_id = ? AND is_default = 0 AND payment_status != 'paid')`;
           params.push(auction_id);
         }
 
